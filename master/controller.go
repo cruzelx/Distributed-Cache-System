@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
@@ -252,17 +253,24 @@ func (m *Master) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete from all replicas; 200 if at least one had the key.
-	deleted := false
+	// Delete from all replicas in parallel; 200 if at least one had the key.
+	found := make(chan bool, len(nodes))
 	for _, node := range nodes {
-		resp, err := m.auxRequest(ctx, http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode == http.StatusOK {
+		go func(node string) {
+			resp, err := m.auxRequest(ctx, http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
+			if err != nil {
+				found <- false
+				return
+			}
+			found <- resp.StatusCode == http.StatusOK
+			drainAndClose(resp.Body)
+		}(node)
+	}
+	deleted := false
+	for range nodes {
+		if <-found {
 			deleted = true
 		}
-		drainAndClose(resp.Body)
 	}
 
 	if !deleted {
@@ -332,86 +340,79 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Group keys by a randomly chosen replica so hot keys spread across replicas.
-	groups := make(map[string][]string)
+	// Each key's replicas in a random order, so hot keys spread across replicas.
+	replicas := make(map[string][]string, len(keys))
+	maxReplicas := 0
 	for _, key := range keys {
 		nodes, err := m.hashring.GetNodes(key, m.replicationFactor)
 		if err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		chosen := nodes[rand.Intn(len(nodes))]
-		groups[chosen] = append(groups[chosen], key)
-	}
-
-	type nodeResult struct {
-		data map[string]string
-		err  error
-	}
-	resultCh := make(chan nodeResult, len(groups))
-
-	for node, batch := range groups {
-		go func(node string, batch []string) {
-			body, err := json.Marshal(batch)
-			if err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			resp, err := m.auxRequest(r.Context(), http.MethodPost, fmt.Sprintf("http://%s/bulk/get", node), body)
-			if err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			defer drainAndClose(resp.Body)
-			var found map[string]string
-			if err := json.NewDecoder(resp.Body).Decode(&found); err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			resultCh <- nodeResult{data: found}
-		}(node, batch)
-	}
-
-	merged := make(map[string]string, len(keys))
-	for range groups {
-		res := <-resultCh
-		if res.err == nil {
-			for k, v := range res.data {
-				merged[k] = v
-			}
+		rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+		replicas[key] = nodes
+		if len(nodes) > maxReplicas {
+			maxReplicas = len(nodes)
 		}
 	}
 
-	// Second pass: for keys not found on their primary, try secondary replicas.
-	if m.replicationFactor > 1 {
+	// Round i asks each still-missing key's i-th replica, batched per node and
+	// fetched in parallel, so every replica is tried exactly once.
+	merged := make(map[string]string, len(keys))
+	for round := 0; round < maxReplicas && r.Context().Err() == nil; round++ {
+		groups := make(map[string][]string)
 		for _, key := range keys {
-			if _, found := merged[key]; found {
+			if _, ok := merged[key]; ok || round >= len(replicas[key]) {
 				continue
 			}
-			nodes, err := m.hashring.GetNodes(key, m.replicationFactor)
-			if err != nil {
-				continue
-			}
-			for _, node := range nodes[1:] {
-				resp, err := m.auxRequest(r.Context(), http.MethodGet, fmt.Sprintf("http://%s/data/%s", node, key), nil)
-				if err != nil {
-					continue
-				}
-				if resp.StatusCode == http.StatusOK {
-					var kv KeyVal
-					if err := json.NewDecoder(resp.Body).Decode(&kv); err == nil {
-						merged[key] = kv.Value
-					}
-					drainAndClose(resp.Body)
-					break
-				}
-				drainAndClose(resp.Body)
-			}
+			node := replicas[key][round]
+			groups[node] = append(groups[node], key)
+		}
+		if len(groups) == 0 {
+			break
+		}
+		for k, v := range m.bulkGetFrom(r.Context(), groups) {
+			merged[k] = v
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(merged)
+}
+
+// bulkGetFrom fetches each node's batch of keys in parallel and merges the
+// results. Nodes that fail are skipped; their keys are simply not found.
+func (m *Master) bulkGetFrom(ctx context.Context, groups map[string][]string) map[string]string {
+	results := make(chan map[string]string, len(groups))
+	for node, batch := range groups {
+		go func(node string, batch []string) {
+			body, err := json.Marshal(batch)
+			if err != nil {
+				results <- nil
+				return
+			}
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/bulk/get", node), body)
+			if err != nil {
+				results <- nil
+				return
+			}
+			defer drainAndClose(resp.Body)
+			var found map[string]string
+			if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&found) != nil {
+				results <- nil
+				return
+			}
+			results <- found
+		}(node, batch)
+	}
+
+	merged := make(map[string]string)
+	for range groups {
+		for k, v := range <-results {
+			merged[k] = v
+		}
+	}
+	return merged
 }
 
 func (m *Master) rebalance(keyvals map[string]string) {
