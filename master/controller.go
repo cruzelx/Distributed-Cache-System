@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -70,11 +71,24 @@ type Master struct {
 }
 
 func NewMaster(role, standby string) *Master {
+	// Pool sized for high fan-out to aux nodes: keep enough idle connections to
+	// avoid opening a new TCP connection per request, cap per-node connections as
+	// backpressure, and expire idle connections before aux's 60s IdleTimeout so
+	// we never reuse one the aux is closing (which surfaced as EOF errors).
 	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
+		MaxIdleConns:        2048,
+		MaxIdleConnsPerHost: 512,
+		MaxConnsPerHost:     512,
+		IdleConnTimeout:     50 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   1 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
 	}
-	client := &http.Client{Transport: transport}
+	// Bound every aux call (including time waiting for a pooled connection) so a
+	// stuck aux can't pin master goroutines forever. Kept below nginx's 15s
+	// proxy_read_timeout so the master answers before nginx gives up.
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
 
 	initMetrics()
 
