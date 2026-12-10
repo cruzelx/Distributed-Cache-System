@@ -12,6 +12,7 @@ User mix (weights): ReadHeavy 70, WriteHeavy 20, Bulk 10, HotKey 10.
 
 import random
 import string
+import uuid
 from locust import task, between
 from locust.contrib.fasthttp import FastHttpUser
 
@@ -86,6 +87,9 @@ class WriteHeavyUser(FastHttpUser):
     weight = 20
     wait_time = between(0.01, 0.1)
 
+    def on_start(self):
+        self.uid = uuid.uuid4().hex
+
     @task(3)
     def put_unique(self):
         """Write a unique key each time to stress the hash ring fan-out."""
@@ -112,8 +116,12 @@ class WriteHeavyUser(FastHttpUser):
 
     @task(1)
     def get_after_write(self):
-        """Write then immediately read the same key — tests replication consistency."""
-        key = f"consistency:{random.randint(0, 100)}"
+        """Write then immediately read the same key — tests replication consistency.
+
+        Each user owns its key, so no other user can overwrite it between the
+        write and the read; a mismatch means the cache returned a stale value.
+        """
+        key = f"consistency:{self.uid}"
         value = random_value(32)
         put_resp = self.client.post(
             "/data",
