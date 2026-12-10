@@ -147,11 +147,16 @@ func (m *Master) Put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
 	// Write to all replicas in parallel; succeed if at least one write lands.
 	errs := make(chan error, len(nodes))
 	for _, node := range nodes {
 		go func(node string) {
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/data", node), "application/json", bytes.NewBuffer(postBody))
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/data", node), postBody)
 			if err != nil {
 				errs <- err
 				return
@@ -200,8 +205,11 @@ func (m *Master) Get(w http.ResponseWriter, r *http.Request) {
 	// Shuffle replicas so reads are spread across all replicas, not always hitting node[0].
 	rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
 	for _, node := range nodes {
-		resp, err := m.client.Get(fmt.Sprintf("http://%s/data/%s", node, key))
+		resp, err := m.auxRequest(r.Context(), http.MethodGet, fmt.Sprintf("http://%s/data/%s", node, key), nil)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // client gone; stop trying replicas
+			}
 			log.Printf("Get: replica %s unavailable: %v", node, err)
 			continue
 		}
@@ -239,14 +247,15 @@ func (m *Master) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
 	// Delete from all replicas; 200 if at least one had the key.
 	deleted := false
 	for _, node := range nodes {
-		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
-		if err != nil {
-			continue
-		}
-		resp, err := m.client.Do(req)
+		resp, err := m.auxRequest(ctx, http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
 		if err != nil {
 			continue
 		}
@@ -283,6 +292,11 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
 	// Fan out to each node in parallel.
 	errs := make(chan error, len(groups))
 	for node, batch := range groups {
@@ -292,7 +306,7 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 				errs <- err
 				return
 			}
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/bulk", node), "application/json", bytes.NewBuffer(body))
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/bulk", node), body)
 			if err != nil {
 				errs <- err
 				return
@@ -343,7 +357,7 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 				resultCh <- nodeResult{err: err}
 				return
 			}
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/bulk/get", node), "application/json", bytes.NewBuffer(body))
+			resp, err := m.auxRequest(r.Context(), http.MethodPost, fmt.Sprintf("http://%s/bulk/get", node), body)
 			if err != nil {
 				resultCh <- nodeResult{err: err}
 				return
@@ -379,7 +393,7 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			for _, node := range nodes[1:] {
-				resp, err := m.client.Get(fmt.Sprintf("http://%s/data/%s", node, key))
+				resp, err := m.auxRequest(r.Context(), http.MethodGet, fmt.Sprintf("http://%s/data/%s", node, key), nil)
 				if err != nil {
 					continue
 				}
