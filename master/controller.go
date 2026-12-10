@@ -156,7 +156,7 @@ func (m *Master) Put(w http.ResponseWriter, r *http.Request) {
 				errs <- err
 				return
 			}
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			errs <- nil
 		}(node)
 	}
@@ -206,13 +206,13 @@ func (m *Master) Get(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			continue
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		io.Copy(w, resp.Body)
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		elapsedTime := time.Since(startTime).Seconds()
 		m.requests.WithLabelValues(r.Method).Inc()
 		m.responseTime.WithLabelValues(r.Method).Observe(elapsedTime)
@@ -253,7 +253,7 @@ func (m *Master) Delete(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode == http.StatusOK {
 			deleted = true
 		}
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 	}
 
 	if !deleted {
@@ -297,7 +297,7 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 				errs <- err
 				return
 			}
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			errs <- nil
 		}(node, batch)
 	}
@@ -348,7 +348,7 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 				resultCh <- nodeResult{err: err}
 				return
 			}
-			defer resp.Body.Close()
+			defer drainAndClose(resp.Body)
 			var found map[string]string
 			if err := json.NewDecoder(resp.Body).Decode(&found); err != nil {
 				resultCh <- nodeResult{err: err}
@@ -388,10 +388,10 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 					if err := json.NewDecoder(resp.Body).Decode(&kv); err == nil {
 						merged[key] = kv.Value
 					}
-					resp.Body.Close()
+					drainAndClose(resp.Body)
 					break
 				}
-				resp.Body.Close()
+				drainAndClose(resp.Body)
 			}
 		}
 	}
@@ -438,7 +438,7 @@ func (m *Master) rebalance(keyvals map[string]string) {
 						log.Printf("failed to send key %s to aux server %s: %v", keyval.Key, node, err)
 						continue
 					}
-					resp.Body.Close()
+					drainAndClose(resp.Body)
 				}
 			}
 		}()
