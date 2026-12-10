@@ -1,0 +1,40 @@
+# Distributed Locust (1 master + N workers) attached to the cache stack's network.
+# Targets nginx directly at http://nginx:3000, skipping the host port forward.
+#
+#   docker compose up --scale worker=8          # web UI at http://localhost:8089
+#   ./run.sh 10000 100 3m 8                      # headless run, see run.sh
+#
+# Requires the main stack to be running (network: distributed-cache-system_cache-network).
+
+services:
+  master:
+    image: locustio/locust:2.32.4
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./:/mnt/locust
+    working_dir: /mnt/locust
+    command: >
+      -f /mnt/locust/locustfile.py --master --host http://nginx:3000
+      ${LOCUST_MASTER_ARGS:-}
+    networks:
+      - cache-network
+
+  worker:
+    image: locustio/locust:2.32.4
+    volumes:
+      - ./:/mnt/locust
+    command: -f /mnt/locust/locustfile.py --worker --master-host master
+    depends_on:
+      - master
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    networks:
+      - cache-network
+
+networks:
+  cache-network:
+    name: distributed-cache-system_cache-network
+    external: true
