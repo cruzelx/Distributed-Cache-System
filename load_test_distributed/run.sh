@@ -19,7 +19,7 @@ export LOCUST_MASTER_ARGS="--headless -u $USERS -r $RATE --run-time $TIME \
 
 # Locust exits 1 when any request failed; still tear down and report.
 set +e
-docker compose up --scale worker="$WORKERS" --abort-on-container-exit --exit-code-from master
+docker compose up --scale worker="$WORKERS" --abort-on-container-exit --exit-code-from locust-master
 CODE=$?
 docker compose down
 echo "Report: $OUT/report.html (locust exit code $CODE)"

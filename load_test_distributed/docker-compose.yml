@@ -7,7 +7,7 @@
 # Requires the main stack to be running (network: distributed-cache-system_cache-network).
 
 services:
-  master:
+  locust-master:
     image: locustio/locust:2.32.4
     ports:
       - "8089:8089"
@@ -24,9 +24,9 @@ services:
     image: locustio/locust:2.32.4
     volumes:
       - ./:/mnt/locust
-    command: -f /mnt/locust/locustfile.py --worker --master-host master
+    command: -f /mnt/locust/locustfile.py --worker --master-host locust-master
     depends_on:
-      - master
+      - locust-master
     ulimits:
       nofile:
         soft: 65535
