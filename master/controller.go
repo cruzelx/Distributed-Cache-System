@@ -289,12 +289,14 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 
 	// Group entries by target nodes; each entry goes to all its replicas.
 	groups := make(map[string][]KeyVal)
-	for _, kv := range entries {
+	entryNodes := make([][]string, len(entries))
+	for i, kv := range entries {
 		nodes, err := m.hashring.GetNodes(kv.Key, m.replicationFactor)
 		if err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		entryNodes[i] = nodes
 		for _, node := range nodes {
 			groups[node] = append(groups[node], kv)
 		}
@@ -306,26 +308,51 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fan out to each node in parallel.
-	errs := make(chan error, len(groups))
+	type nodeResult struct {
+		node string
+		err  error
+	}
+	results := make(chan nodeResult, len(groups))
 	for node, batch := range groups {
 		go func(node string, batch []KeyVal) {
 			body, err := json.Marshal(batch)
 			if err != nil {
-				errs <- err
+				results <- nodeResult{node, err}
 				return
 			}
 			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/bulk", node), body)
 			if err != nil {
-				errs <- err
+				results <- nodeResult{node, err}
 				return
 			}
 			drainAndClose(resp.Body)
-			errs <- nil
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("status %d", resp.StatusCode)
+			}
+			results <- nodeResult{node, err}
 		}(node, batch)
 	}
 
+	succeeded := make(map[string]bool, len(groups))
 	for range groups {
-		if err := <-errs; err != nil {
+		res := <-results
+		if res.err != nil {
+			log.Printf("BulkPut: replica write to %s failed: %v", res.node, res.err)
+			continue
+		}
+		succeeded[res.node] = true
+	}
+
+	// Like Put: succeed as long as every entry landed on at least one replica.
+	for _, nodes := range entryNodes {
+		landed := false
+		for _, node := range nodes {
+			if succeeded[node] {
+				landed = true
+				break
+			}
+		}
+		if !landed {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
