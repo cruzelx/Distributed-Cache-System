@@ -1,24 +1,20 @@
 """
-Distributed Cache Load Test
-============================
-Run against the live EKS endpoint:
+Distributed Cache Load Test (distributed + FastHttpUser)
+========================================================
+Realistic mixed cache workload:
+  - uses FastHttpUser (geventhttpclient) — ~5-10x less CPU per request
+  - meant to run as a Locust master + N workers inside the cache-network
+    Docker network (see docker-compose.yml / run.sh), so load is spread over
+    many cores and bypasses Docker Desktop's localhost port forwarding.
 
-  locust -f locust.py \
-    --host <hosted-cache-endpoint> \
-    --headless -u 100 -r 10 --run-time 2m
-
-Or open the web UI (default localhost:8089) and configure interactively:
-  locust -f locust.py --host <endpoint>
-
-Three user types simulate a realistic workload mix:
-  - ReadHeavyUser  (70% of users) — read-heavy, cache-hit focused
-  - WriteHeavyUser (20% of users) — write-heavy, many unique keys
-  - BulkUser       (10% of users) — bulk get/set operations
+User mix (weights): ReadHeavy 70, WriteHeavy 20, Bulk 10, HotKey 10.
 """
 
 import random
 import string
-from locust import HttpUser, task, between
+import uuid
+from locust import task, between
+from locust.contrib.fasthttp import FastHttpUser
 
 
 # ---------------------------------------------------------------------------
@@ -40,7 +36,7 @@ def random_key():
 # Read-heavy user — simulates a typical cache consumer
 # Reads 4x more than it writes; expects mostly cache hits.
 # ---------------------------------------------------------------------------
-class ReadHeavyUser(HttpUser):
+class ReadHeavyUser(FastHttpUser):
     weight = 70
     wait_time = between(0.05, 0.2)
 
@@ -87,9 +83,12 @@ class ReadHeavyUser(HttpUser):
 # ---------------------------------------------------------------------------
 # Write-heavy user — simulates an ingestion pipeline writing many unique keys
 # ---------------------------------------------------------------------------
-class WriteHeavyUser(HttpUser):
+class WriteHeavyUser(FastHttpUser):
     weight = 20
     wait_time = between(0.01, 0.1)
+
+    def on_start(self):
+        self.uid = uuid.uuid4().hex
 
     @task(3)
     def put_unique(self):
@@ -117,8 +116,12 @@ class WriteHeavyUser(HttpUser):
 
     @task(1)
     def get_after_write(self):
-        """Write then immediately read the same key — tests replication consistency."""
-        key = f"consistency:{random.randint(0, 100)}"
+        """Write then immediately read the same key — tests replication consistency.
+
+        Each user owns its key, so no other user can overwrite it between the
+        write and the read; a mismatch means the cache returned a stale value.
+        """
+        key = f"consistency:{self.uid}"
         value = random_value(32)
         put_resp = self.client.post(
             "/data",
@@ -149,7 +152,7 @@ class WriteHeavyUser(HttpUser):
 # ---------------------------------------------------------------------------
 # Bulk user — exercises the bulk endpoints
 # ---------------------------------------------------------------------------
-class BulkUser(HttpUser):
+class BulkUser(FastHttpUser):
     weight = 10
     wait_time = between(0.5, 2.0)
 
@@ -195,7 +198,7 @@ HOT_KEY = "hotkey:burn"
 HOT_VALUE = "hot-key-test-value"
 
 
-class HotKeyUser(HttpUser):
+class HotKeyUser(FastHttpUser):
     weight = 10
     wait_time = between(0.01, 0.05)
 

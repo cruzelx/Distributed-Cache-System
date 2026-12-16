@@ -68,13 +68,19 @@ func Start() {
 	// Instrumentation
 	r.Handle("/metrics", promhttp.Handler())
 
-	loggedHandler := handlers.LoggingHandler(os.Stdout, r)
+	// Per-request access logging writes synchronously to stdout before the
+	// response is flushed; under load a backed-up log pipe stalls every request.
+	// Off by default; set ACCESS_LOG=true to enable for debugging.
+	var handler http.Handler = r
+	if os.Getenv("ACCESS_LOG") == "true" {
+		handler = handlers.LoggingHandler(os.Stdout, r)
+	}
 	srv := http.Server{
 		Addr:         fmt.Sprintf(":%s", port),
 		WriteTimeout: time.Second * 15,
 		ReadTimeout:  time.Second * 15,
 		IdleTimeout:  time.Second * 60,
-		Handler:      loggedHandler,
+		Handler:      handler,
 	}
 
 	errChan := make(chan error)

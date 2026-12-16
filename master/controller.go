@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -67,17 +69,27 @@ type Master struct {
 	deadAuxChan  chan string
 	aliveAuxChan chan string
 	healthDone   chan struct{}
-
-	// replicaSem limits total concurrent outgoing writes to aux nodes.
-	replicaSem chan struct{}
 }
 
 func NewMaster(role, standby string) *Master {
+	// Pool sized for high fan-out to aux nodes: keep enough idle connections to
+	// avoid opening a new TCP connection per request, cap per-node connections as
+	// backpressure, and expire idle connections before aux's 60s IdleTimeout so
+	// we never reuse one the aux is closing (which surfaced as EOF errors).
 	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
+		MaxIdleConns:        2048,
+		MaxIdleConnsPerHost: 512,
+		MaxConnsPerHost:     512,
+		IdleConnTimeout:     50 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   1 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
 	}
-	client := &http.Client{Transport: transport}
+	// Bound every aux call (including time waiting for a pooled connection) so a
+	// stuck aux can't pin master goroutines forever. Kept below nginx's 15s
+	// proxy_read_timeout so the master answers before nginx gives up.
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
 
 	initMetrics()
 
@@ -99,7 +111,6 @@ func NewMaster(role, standby string) *Master {
 		role:              role,
 		standby:           standby,
 		replicationFactor: rf,
-		replicaSem:        make(chan struct{}, 64),
 	}
 	m.isPrimary.Store(role == "primary")
 	return m
@@ -137,18 +148,21 @@ func (m *Master) Put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
 	// Write to all replicas in parallel; succeed if at least one write lands.
 	errs := make(chan error, len(nodes))
 	for _, node := range nodes {
 		go func(node string) {
-			m.replicaSem <- struct{}{}
-			defer func() { <-m.replicaSem }()
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/data", node), "application/json", bytes.NewBuffer(postBody))
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/data", node), postBody)
 			if err != nil {
 				errs <- err
 				return
 			}
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			errs <- nil
 		}(node)
 	}
@@ -192,19 +206,22 @@ func (m *Master) Get(w http.ResponseWriter, r *http.Request) {
 	// Shuffle replicas so reads are spread across all replicas, not always hitting node[0].
 	rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
 	for _, node := range nodes {
-		resp, err := m.client.Get(fmt.Sprintf("http://%s/data/%s", node, key))
+		resp, err := m.auxRequest(r.Context(), http.MethodGet, fmt.Sprintf("http://%s/data/%s", node, key), nil)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // client gone; stop trying replicas
+			}
 			log.Printf("Get: replica %s unavailable: %v", node, err)
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
+			drainAndClose(resp.Body)
 			continue
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		io.Copy(w, resp.Body)
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		elapsedTime := time.Since(startTime).Seconds()
 		m.requests.WithLabelValues(r.Method).Inc()
 		m.responseTime.WithLabelValues(r.Method).Observe(elapsedTime)
@@ -231,21 +248,29 @@ func (m *Master) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete from all replicas; 200 if at least one had the key.
-	deleted := false
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
+	// Delete from all replicas in parallel; 200 if at least one had the key.
+	found := make(chan bool, len(nodes))
 	for _, node := range nodes {
-		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
-		if err != nil {
-			continue
-		}
-		resp, err := m.client.Do(req)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode == http.StatusOK {
+		go func(node string) {
+			resp, err := m.auxRequest(ctx, http.MethodDelete, fmt.Sprintf("http://%s/data/%s", node, key), nil)
+			if err != nil {
+				found <- false
+				return
+			}
+			found <- resp.StatusCode == http.StatusOK
+			drainAndClose(resp.Body)
+		}(node)
+	}
+	deleted := false
+	for range nodes {
+		if <-found {
 			deleted = true
 		}
-		resp.Body.Close()
 	}
 
 	if !deleted {
@@ -264,40 +289,70 @@ func (m *Master) BulkPut(w http.ResponseWriter, r *http.Request) {
 
 	// Group entries by target nodes; each entry goes to all its replicas.
 	groups := make(map[string][]KeyVal)
-	for _, kv := range entries {
+	entryNodes := make([][]string, len(entries))
+	for i, kv := range entries {
 		nodes, err := m.hashring.GetNodes(kv.Key, m.replicationFactor)
 		if err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		entryNodes[i] = nodes
 		for _, node := range nodes {
 			groups[node] = append(groups[node], kv)
 		}
 	}
 
+	ctx, ok := writeContext(r)
+	if !ok {
+		return
+	}
+
 	// Fan out to each node in parallel.
-	errs := make(chan error, len(groups))
+	type nodeResult struct {
+		node string
+		err  error
+	}
+	results := make(chan nodeResult, len(groups))
 	for node, batch := range groups {
 		go func(node string, batch []KeyVal) {
-			m.replicaSem <- struct{}{}
-			defer func() { <-m.replicaSem }()
 			body, err := json.Marshal(batch)
 			if err != nil {
-				errs <- err
+				results <- nodeResult{node, err}
 				return
 			}
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/bulk", node), "application/json", bytes.NewBuffer(body))
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/bulk", node), body)
 			if err != nil {
-				errs <- err
+				results <- nodeResult{node, err}
 				return
 			}
-			resp.Body.Close()
-			errs <- nil
+			drainAndClose(resp.Body)
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("status %d", resp.StatusCode)
+			}
+			results <- nodeResult{node, err}
 		}(node, batch)
 	}
 
+	succeeded := make(map[string]bool, len(groups))
 	for range groups {
-		if err := <-errs; err != nil {
+		res := <-results
+		if res.err != nil {
+			log.Printf("BulkPut: replica write to %s failed: %v", res.node, res.err)
+			continue
+		}
+		succeeded[res.node] = true
+	}
+
+	// Like Put: succeed as long as every entry landed on at least one replica.
+	for _, nodes := range entryNodes {
+		landed := false
+		for _, node := range nodes {
+			if succeeded[node] {
+				landed = true
+				break
+			}
+		}
+		if !landed {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
@@ -312,86 +367,79 @@ func (m *Master) BulkGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Group keys by a randomly chosen replica so hot keys spread across replicas.
-	groups := make(map[string][]string)
+	// Each key's replicas in a random order, so hot keys spread across replicas.
+	replicas := make(map[string][]string, len(keys))
+	maxReplicas := 0
 	for _, key := range keys {
 		nodes, err := m.hashring.GetNodes(key, m.replicationFactor)
 		if err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
-		chosen := nodes[rand.Intn(len(nodes))]
-		groups[chosen] = append(groups[chosen], key)
-	}
-
-	type nodeResult struct {
-		data map[string]string
-		err  error
-	}
-	resultCh := make(chan nodeResult, len(groups))
-
-	for node, batch := range groups {
-		go func(node string, batch []string) {
-			body, err := json.Marshal(batch)
-			if err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			resp, err := m.client.Post(fmt.Sprintf("http://%s/bulk/get", node), "application/json", bytes.NewBuffer(body))
-			if err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			defer resp.Body.Close()
-			var found map[string]string
-			if err := json.NewDecoder(resp.Body).Decode(&found); err != nil {
-				resultCh <- nodeResult{err: err}
-				return
-			}
-			resultCh <- nodeResult{data: found}
-		}(node, batch)
-	}
-
-	merged := make(map[string]string, len(keys))
-	for range groups {
-		res := <-resultCh
-		if res.err == nil {
-			for k, v := range res.data {
-				merged[k] = v
-			}
+		rand.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+		replicas[key] = nodes
+		if len(nodes) > maxReplicas {
+			maxReplicas = len(nodes)
 		}
 	}
 
-	// Second pass: for keys not found on their primary, try secondary replicas.
-	if m.replicationFactor > 1 {
+	// Round i asks each still-missing key's i-th replica, batched per node and
+	// fetched in parallel, so every replica is tried exactly once.
+	merged := make(map[string]string, len(keys))
+	for round := 0; round < maxReplicas && r.Context().Err() == nil; round++ {
+		groups := make(map[string][]string)
 		for _, key := range keys {
-			if _, found := merged[key]; found {
+			if _, ok := merged[key]; ok || round >= len(replicas[key]) {
 				continue
 			}
-			nodes, err := m.hashring.GetNodes(key, m.replicationFactor)
-			if err != nil {
-				continue
-			}
-			for _, node := range nodes[1:] {
-				resp, err := m.client.Get(fmt.Sprintf("http://%s/data/%s", node, key))
-				if err != nil {
-					continue
-				}
-				if resp.StatusCode == http.StatusOK {
-					var kv KeyVal
-					if err := json.NewDecoder(resp.Body).Decode(&kv); err == nil {
-						merged[key] = kv.Value
-					}
-					resp.Body.Close()
-					break
-				}
-				resp.Body.Close()
-			}
+			node := replicas[key][round]
+			groups[node] = append(groups[node], key)
+		}
+		if len(groups) == 0 {
+			break
+		}
+		for k, v := range m.bulkGetFrom(r.Context(), groups) {
+			merged[k] = v
 		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(merged)
+}
+
+// bulkGetFrom fetches each node's batch of keys in parallel and merges the
+// results. Nodes that fail are skipped; their keys are simply not found.
+func (m *Master) bulkGetFrom(ctx context.Context, groups map[string][]string) map[string]string {
+	results := make(chan map[string]string, len(groups))
+	for node, batch := range groups {
+		go func(node string, batch []string) {
+			body, err := json.Marshal(batch)
+			if err != nil {
+				results <- nil
+				return
+			}
+			resp, err := m.auxRequest(ctx, http.MethodPost, fmt.Sprintf("http://%s/bulk/get", node), body)
+			if err != nil {
+				results <- nil
+				return
+			}
+			defer drainAndClose(resp.Body)
+			var found map[string]string
+			if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&found) != nil {
+				results <- nil
+				return
+			}
+			results <- found
+		}(node, batch)
+	}
+
+	merged := make(map[string]string)
+	for range groups {
+		for k, v := range <-results {
+			merged[k] = v
+		}
+	}
+	return merged
 }
 
 func (m *Master) rebalance(keyvals map[string]string) {
@@ -432,7 +480,7 @@ func (m *Master) rebalance(keyvals map[string]string) {
 						log.Printf("failed to send key %s to aux server %s: %v", keyval.Key, node, err)
 						continue
 					}
-					resp.Body.Close()
+					drainAndClose(resp.Body)
 				}
 			}
 		}()

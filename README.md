@@ -823,36 +823,37 @@ echo "Missing keys: $MISSING / 20"
 
 ## Load Testing
 
-Uses [Locust](https://locust.io/) to drive realistic mixed workloads. The test file is at `load_test/locust.py`.
+Uses [Locust](https://locust.io/) to drive realistic mixed workloads. The test lives in `load_test_distributed/` and runs as one Locust master plus N workers in Docker, so load is spread over many cores.
 
-**Install Locust:**
-
-```bash
-pip install locust
-```
-
-**Run against the live EKS endpoint:**
+**Run against the local Docker Compose stack** (the main stack must already be up):
 
 ```bash
-cd load_test
+cd load_test_distributed
 
-locust -f locust.py \
-  --host http://<NLB-DNS> \
-  --headless -u 100 -r 10 --run-time 2m \
-  --html ../load_test_report.html
+# ./run.sh [users] [spawn_rate] [run_time] [workers]
+./run.sh 10000 100 3m 8
 ```
+
+The arguments shown are the defaults. Workers join the cache stack's Docker network and target nginx directly. The HTML report and CSV stats land in `load_test_distributed/results/<timestamp>/`.
 
 **Run with the interactive web UI** (opens at `http://localhost:8089`):
 
 ```bash
-locust -f locust.py --host http://<NLB-DNS>
+cd load_test_distributed
+docker compose up --scale worker=8
 ```
 
-**Run against the local Docker Compose stack:**
+**Run against the live EKS endpoint** (single Locust process, no Docker):
 
 ```bash
-locust -f locust.py --host http://localhost:8080 \
-  --headless -u 50 -r 5 --run-time 1m
+pip install locust
+cd load_test_distributed
+mkdir -p results
+
+locust -f locustfile.py \
+  --host http://<NLB-DNS> \
+  --headless -u 100 -r 10 --run-time 2m \
+  --html results/eks-report.html
 ```
 
 **What the test simulates:**
@@ -888,7 +889,7 @@ p99: 120ms
 0 failures across 69,683 requests
 ```
 
-**Tuning parameters** (edit `locust.py` or pass via CLI):
+**Tuning parameters** (`locust` CLI flags; `run.sh` takes the same values as positional arguments):
 
 | Parameter | CLI flag | Description |
 |---|---|---|
