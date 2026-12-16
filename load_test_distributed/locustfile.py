@@ -1,7 +1,7 @@
 """
 Distributed Cache Load Test (distributed + FastHttpUser)
 ========================================================
-Same workload as load_test/locust.py, but:
+Realistic mixed cache workload:
   - uses FastHttpUser (geventhttpclient) — ~5-10x less CPU per request
   - meant to run as a Locust master + N workers inside the cache-network
     Docker network (see docker-compose.yml / run.sh), so load is spread over
