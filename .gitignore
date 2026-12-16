@@ -36,3 +36,7 @@ infrastructure/bootstrap/terraform.tfstate.backup
 infrastructure/**/.terraform.lock.hcl
 infrastructure/.terraform.lock.hcl
 infrastructure/**/override.tf
+
+# Nix build links
+result
+result-*
