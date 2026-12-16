@@ -24,6 +24,10 @@
         load-balancer = ./nix/modules/load-balancer.nix;
       };
 
+      checks = forAllSystems (pkgs: {
+        cluster = pkgs.testers.runNixOSTest ./nix/tests/cluster.nix;
+      });
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
