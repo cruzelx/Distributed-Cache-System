@@ -18,6 +18,12 @@
     {
       packages = forAllSystems (pkgs: import ./nix/packages.nix { inherit pkgs; });
 
+      nixosModules = {
+        master = ./nix/modules/master.nix;
+        auxiliary = ./nix/modules/auxiliary.nix;
+        load-balancer = ./nix/modules/load-balancer.nix;
+      };
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
